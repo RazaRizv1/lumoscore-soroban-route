@@ -1,0 +1,132 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Deploy LumosCore swap contract</title>
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<style>
+  body{margin:0;background:#0d1117;color:#e6edf3;font:14px/1.5 system-ui,-apple-system,Segoe UI,sans-serif;display:flex;justify-content:center}
+  .card{max-width:520px;width:100%;margin:48px 16px;background:#161b22;border:1px solid #30363d;border-radius:12px;padding:24px}
+  h1{font-size:18px;margin:0 0 4px} .sub{color:#8b949e;margin:0 0 20px}
+  .row{display:flex;justify-content:space-between;padding:6px 0;border-bottom:1px solid #21262d;font-size:13px}
+  .row span:first-child{color:#8b949e} code{font-size:12px;word-break:break-all}
+  button{width:100%;margin-top:16px;padding:12px;border:0;border-radius:8px;background:#f0883e;color:#fff;font-weight:600;font-size:14px;cursor:pointer}
+  button:disabled{background:#30363d;color:#8b949e;cursor:default}
+  #log{margin-top:16px;font-size:13px;white-space:pre-wrap} .ok{color:#3fb950} .err{color:#f85149} .dim{color:#8b949e}
+</style>
+</head>
+<body>
+<div class="card">
+  <h1>Deploy LumosCore swap contract</h1>
+  <p class="sub">Stellar mainnet. Two approvals in Varial: upload, then create. Network fee about 17–18 XLM in total.</p>
+  <div class="row"><span>Swaps through</span><code>SushiSwap router CDMIM2…ZCHL</code></div>
+  <div class="row"><span>Fees go to</span><code>GAMZFX…LJKD</code></div>
+  <div class="row"><span>Admin / upgrade</span><span>None — fixed forever</span></div>
+  <div class="row"><span>Wallet</span><span id="who">Not connected</span></div>
+  <button id="go" disabled>Loading…</button>
+  <div id="log"></div>
+</div>
+<script src="/sdk.js"></script>
+<script type="module">
+import * as M from 'https://esm.sh/@stellar/freighter-api@6';
+// Same as the site (lx-stellarconnect): the esm build may put the API on .default; an older wallet injects window.freighterApi.
+const pick = (o) => o && typeof o.requestAccess === 'function' && typeof o.signTransaction === 'function' ? o : null;
+const F = pick(M) || pick(M.default) || pick(window.freighterApi) || {};
+const S = window.StellarSdk;
+const RPC = new S.rpc.Server('https://soroban-rpc.mainnet.stellar.gateway.fm');
+const NET = S.Networks.PUBLIC;
+const ROUTER = 'CDMIM23WOUL5CZBKX3GOA3V5R5AMVIMTCP52KCDQORWELAPLJ27WZCHL';
+const COLLECTOR = 'GAMZFXIJD5E3PNRFCG6VPXCJNUOZAP5BY2P3MU3ZXXUSVM2UY5P6LJKD';
+const $ = (id) => document.getElementById(id), btn = $('go');
+const log = (t, c) => { const d = document.createElement('div'); d.className = c || ''; d.textContent = t; $('log').appendChild(d); };
+let me = null, wasm = null;
+const hex = (u) => Array.from(u, (b) => b.toString(16).padStart(2, '0')).join('');
+
+async function sign(tx) {
+  const r = await F.signTransaction(tx.toXDR(), { networkPassphrase: NET, address: me });
+  if (r.error) throw new Error('Wallet: ' + (r.error.message || r.error));
+  return S.TransactionBuilder.fromXDR(r.signedTxXdr, NET);
+}
+async function send(op, what) {
+  const acc = await RPC.getAccount(me);
+  let tx = new S.TransactionBuilder(acc, { fee: '1000000', networkPassphrase: NET }).addOperation(op).setTimeout(300).build();
+  tx = await RPC.prepareTransaction(tx);
+  log(what + ': approve in Varial…', 'dim');
+  const signed = await sign(tx);
+  const s = await RPC.sendTransaction(signed);
+  if (s.status === 'ERROR') throw new Error(what + ' was refused by the network');
+  for (let i = 0; i < 40; i++) {
+    await new Promise((r) => setTimeout(r, 2000));
+    const g = await RPC.getTransaction(s.hash);
+    if (g.status === 'SUCCESS') { log(what + ': done ✓  tx ' + s.hash.slice(0, 12) + '…', 'ok'); return { hash: s.hash, g }; }
+    if (g.status === 'FAILED') throw new Error(what + ' failed on chain (tx ' + s.hash + ')');
+  }
+  throw new Error(what + ': no answer from the network yet. tx ' + s.hash);
+}
+function contractIdFor(salt) {
+  const pre = S.xdr.HashIdPreimage.envelopeTypeContractId(new S.xdr.HashIdPreimageContractId({
+    networkId: S.hash(new TextEncoder().encode(NET)),
+    contractIdPreimage: S.xdr.ContractIdPreimage.contractIdPreimageFromAddress(new S.xdr.ContractIdPreimageFromAddress({
+      address: new S.Address(me).toScAddress(), salt })) }));
+  return S.StrKey.encodeContract(S.hash(pre.toXDR()));
+}
+async function exists(key) { return (await RPC.getLedgerEntries(key)).entries.length > 0; }
+async function read(id, fn) {
+  const acc = await RPC.getAccount(me);
+  const tx = new S.TransactionBuilder(acc, { fee: '100', networkPassphrase: NET }).addOperation(new S.Contract(id).call(fn)).setTimeout(60).build();
+  const r = await RPC.simulateTransaction(tx);
+  return S.scValToNative(r.result.retval);
+}
+
+async function connect() {
+  const a = await F.requestAccess();
+  if (a.error || !a.address) throw new Error('Varial did not connect: ' + (a.error && (a.error.message || a.error) || 'no address'));
+  me = a.address;
+  const n = await F.getNetworkDetails();
+  if (n && n.networkPassphrase && n.networkPassphrase !== NET) throw new Error('Varial is on ' + n.network + '. Switch it to Mainnet and reload.');
+  const acc = await fetch('https://horizon.stellar.org/accounts/' + me).then((r) => r.json());
+  const xlm = +acc.balances.find((b) => b.asset_type === 'native').balance;
+  $('who').textContent = me.slice(0, 6) + '…' + me.slice(-4) + '  ·  ' + xlm.toFixed(2) + ' XLM';
+  if (xlm < 22) log('This wallet has ' + xlm.toFixed(2) + ' XLM. About 20 XLM is needed (fee + reserve).', 'err');
+  btn.textContent = 'Deploy (2 approvals)'; btn.onclick = deploy;
+}
+
+async function deploy() {
+  btn.disabled = true;
+  try {
+    const hash = S.hash(wasm);
+    const codeKey = S.xdr.LedgerKey.contractCode(new S.xdr.LedgerKeyContractCode({ hash }));
+    const out = { wasmHash: hex(hash), deployer: me };
+    if (await exists(codeKey)) log('1/2 Upload: already on chain ✓', 'ok');
+    else out.uploadTx = (await send(S.Operation.uploadContractWasm({ wasm }), '1/2 Upload')).hash;
+
+    const salt = S.hash(new TextEncoder().encode('lumoscore-route-v1'));
+    let id = contractIdFor(salt);
+    const instKey = new S.Contract(id).getFootprint();
+    if (await exists(instKey)) log('2/2 Create: already exists ✓', 'ok');
+    else {
+      const cr = await send(S.Operation.createCustomContract({ address: new S.Address(me), wasmHash: hash, salt,
+        constructorArgs: [new S.Address(ROUTER).toScVal(), new S.Address(COLLECTOR).toScVal()] }), '2/2 Create');
+      out.createTx = cr.hash;
+      if (cr.g.returnValue) id = S.Address.fromScVal(cr.g.returnValue).toString();
+    }
+
+    const r = await read(id, 'router'), c = await read(id, 'collector');
+    if (r !== ROUTER || c !== COLLECTOR) throw new Error('Contract answers with the wrong settings: ' + r + ' / ' + c);
+    out.contractId = id;
+    await fetch('/done', { method: 'POST', body: JSON.stringify(out) });
+    log('\nAll done. Contract ' + id + '\nYou can close this page.', 'ok');
+    btn.textContent = 'Deployed ✓';
+  } catch (e) { log(e.message || String(e), 'err'); btn.disabled = false; btn.textContent = 'Try again'; }
+}
+
+(async () => {
+  try {
+    wasm = new Uint8Array(await fetch('/route.wasm').then((r) => r.arrayBuffer()));
+    btn.disabled = false; btn.textContent = 'Connect Varial';
+    btn.onclick = () => connect().catch((e) => log(e.message || String(e), 'err'));
+  } catch (e) { log('Could not load the contract file: ' + e.message, 'err'); }
+})();
+</script>
+</body>
+</html>

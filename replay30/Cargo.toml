@@ -1,0 +1,14 @@
+[package]
+name = "lumoscore-replay30"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+# Test-only crate: replays the UPLOADED route wasm (built with soroban-sdk 23) against copies of mainnet state whose contracts
+# were built for newer protocols (Aquarius router: protocol 29), which the sdk-23 test host refuses to run.
+[lib]
+crate-type = ["rlib"]
+
+[dependencies]
+soroban-sdk = { version = "30", features = ["testutils"] }
+soroban-ledger-snapshot = "30"
