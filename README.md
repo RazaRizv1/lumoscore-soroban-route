@@ -42,3 +42,7 @@ stellar contract build
 ```
 
 The deployed WASM was optimised with `wasm-opt` (binaryen).
+
+## License
+
+[MIT](LICENSE) © 2026 LumosCore OÜ
